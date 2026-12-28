@@ -581,5 +581,138 @@ var _ = Describe("CloudflareAccessApplication controller", Ordered, func() {
 				g.Expect(cfResource.Name).To(Equal(found.Spec.Name))
 			}, time.Second*45, time.Second).Should(Succeed(), logOutput.GetOutput())
 		})
+
+		It("should successfully reconcile a SaaS OIDC CloudflareAccessApplication and manage its Secret", func() {
+			typeNamespaceName := types.NamespacedName{Name: "cloudflare-app-saas-oidc", Namespace: cloudflareName}
+			tTrue := true
+			tFalse := false
+
+			app := &v1alpha1.CloudflareAccessApplication{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      typeNamespaceName.Name,
+					Namespace: namespace.Name,
+				},
+				Spec: v1alpha1.CloudflareAccessApplicationSpec{
+					Name:                   "integration saas oidc test",
+					Type:                   v1alpha1.AccessApplicationType(cftypes.AccessApplicationTypeSaaS),
+					AppLauncherVisible:     &tTrue,
+					AutoRedirectToIdentity: &tFalse,
+					SaaSApp: &v1alpha1.CloudflareAccessSaaSAppSpec{
+						AuthType: "oidc",
+						RedirectURIs: []string{
+							"https://oidc-test.cf-operator-tests.uk/auth/oidc/callback",
+						},
+						GrantTypes: []string{
+							"authorization_code",
+							"authorization_code_with_pkce",
+						},
+						Scopes: []string{
+							"openid",
+							"email",
+							"profile",
+						},
+						AppLauncherURL: "https://oidc-test.cf-operator-tests.uk",
+					},
+					Policies: v1alpha1.CloudflareAccessPolicyList{
+						{
+							Name:     "saas_oidc_allow",
+							Decision: "allow",
+							Include: []v1alpha1.CloudFlareAccessGroupRule{
+								{
+									EmailDomains: []string{"cf-operator-tests.uk"},
+								},
+							},
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, app)).To(Succeed())
+
+			found := &v1alpha1.CloudflareAccessApplication{}
+			By("Checking status fields are populated")
+			Eventually(func(g Gomega) {
+				found = &v1alpha1.CloudflareAccessApplication{}
+				g.Expect(k8sClient.Get(ctx, typeNamespaceName, found)).To(Succeed())
+				g.Expect(found.Status.AccessApplicationID).ToNot(BeEmpty())
+				g.Expect(found.Status.ClientID).ToNot(BeEmpty())
+				g.Expect(found.Status.Issuer).ToNot(BeEmpty())
+				g.Expect(found.Status.DiscoveryURL).ToNot(BeEmpty())
+				g.Expect(found.Status.SecretRef).ToNot(BeNil())
+				g.Expect(found.Status.SecretRef.Name).To(Equal(typeNamespaceName.Name))
+			}, time.Second*25, time.Second).Should(Succeed(), logOutput.GetOutput())
+
+			secret := &corev1.Secret{}
+			By("Checking owned Secret contains expected OIDC keys and owner reference")
+			Eventually(func(g Gomega) {
+				secret = &corev1.Secret{}
+				g.Expect(k8sClient.Get(ctx, typeNamespaceName, secret)).To(Succeed())
+				g.Expect(string(secret.Data["clientId"])).To(Equal(found.Status.ClientID))
+				g.Expect(string(secret.Data["clientSecret"])).ToNot(BeEmpty())
+				g.Expect(string(secret.Data["issuer"])).To(Equal(found.Status.Issuer))
+				g.Expect(string(secret.Data["discoveryUrl"])).To(Equal(found.Status.DiscoveryURL))
+				g.Expect(string(secret.Data["authorizationEndpoint"])).ToNot(BeEmpty())
+				g.Expect(string(secret.Data["tokenEndpoint"])).ToNot(BeEmpty())
+				g.Expect(string(secret.Data["jwksEndpoint"])).ToNot(BeEmpty())
+				g.Expect(string(secret.Data["userinfoEndpoint"])).ToNot(BeEmpty())
+				g.Expect(string(secret.Data["applicationId"])).To(Equal(found.Status.AccessApplicationID))
+				g.Expect(secret.OwnerReferences).ToNot(BeEmpty())
+				g.Expect(secret.OwnerReferences[0].Name).To(Equal(found.Name))
+			}, time.Second*15, time.Second).Should(Succeed())
+
+			initialClientID := string(secret.Data["clientId"])
+			initialClientSecret := string(secret.Data["clientSecret"])
+
+			By("Checking reusable policy is attached in Cloudflare")
+			Eventually(func(g Gomega) {
+				pols, pErr := api.AccessPolicies(ctx, found.Status.AccessApplicationID)
+				g.Expect(pErr).ToNot(HaveOccurred())
+				g.Expect(pols).To(HaveLen(1))
+				g.Expect(pols[0].Reusable).To(BeTrue())
+				g.Expect(pols[0].Name).To(Equal("saas_oidc_allow"))
+			}, time.Second*25, time.Second).Should(Succeed())
+
+			By("Updating name, redirectUris, and policy name")
+			updatedName := "integration saas oidc updated"
+			updatedRedirect := "https://oidc-test-updated.cf-operator-tests.uk/auth/oidc/callback"
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, typeNamespaceName, found)).To(Succeed())
+				found.Spec.Name = updatedName
+				found.Spec.SaaSApp.RedirectURIs = append(found.Spec.SaaSApp.RedirectURIs, updatedRedirect)
+				found.Spec.Policies[0].Name = "saas_oidc_allow_updated"
+				g.Expect(k8sClient.Update(ctx, found)).To(Succeed())
+			}, time.Second*10, time.Second).Should(Succeed())
+
+			By("Verifying Cloudflare reflects updates and Secret credentials are preserved")
+			Eventually(func(g Gomega) {
+				cfResource, err := api.AccessApplication(ctx, found.Status.AccessApplicationID)
+				g.Expect(err).ToNot(HaveOccurred())
+				g.Expect(cfResource.Name).To(Equal(updatedName))
+				g.Expect(cfResource.SaaSApp).ToNot(BeNil())
+				g.Expect(cfResource.SaaSApp.RedirectURIs).To(ContainElements(
+					"https://oidc-test.cf-operator-tests.uk/auth/oidc/callback",
+					updatedRedirect,
+				))
+
+				pols, pErr := api.AccessPolicies(ctx, found.Status.AccessApplicationID)
+				g.Expect(pErr).ToNot(HaveOccurred())
+				g.Expect(pols).To(HaveLen(1))
+				g.Expect(pols[0].Name).To(Equal("saas_oidc_allow_updated"))
+
+				g.Expect(k8sClient.Get(ctx, typeNamespaceName, secret)).To(Succeed())
+				g.Expect(string(secret.Data["clientId"])).To(Equal(initialClientID))
+				g.Expect(string(secret.Data["clientSecret"])).To(Equal(initialClientSecret))
+			}, time.Second*35, time.Second).Should(Succeed(), logOutput.GetOutput())
+
+			By("Deleting the SaaS OIDC CR and verifying Cloudflare cleanup")
+			appID := found.Status.AccessApplicationID
+			Expect(k8sClient.Delete(ctx, found)).To(Succeed())
+			Eventually(func() error {
+				return k8sClient.Get(ctx, typeNamespaceName, found)
+			}, time.Second*15, time.Second).Should(Not(Succeed()))
+			Eventually(func() bool {
+				_, err := api.AccessApplication(ctx, appID)
+				return cfapi.IsNotFoundError(err)
+			}, time.Second*15, time.Second).Should(BeTrue())
+		})
 	})
 })

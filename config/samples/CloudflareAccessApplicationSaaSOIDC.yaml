@@ -1,0 +1,28 @@
+apiVersion: cloudflare.zelic.io/v1alpha1
+kind: CloudflareAccessApplication
+metadata:
+  name: cloudflareaccessapplication-saas-oidc-sample
+  namespace: default
+spec:
+  name: My OIDC SaaS App
+  type: saas
+  appLauncherVisible: true
+  autoRedirectToIdentity: false
+  saasApp:
+    authType: oidc
+    appLauncherUrl: https://app.example.com
+    redirectUris:
+      - https://app.example.com/auth/oidc/callback
+    grantTypes:
+      - authorization_code
+      - authorization_code_with_pkce
+    scopes:
+      - openid
+      - email
+      - profile
+  policies:
+    - name: Allow Example Users
+      decision: allow
+      include:
+        - emailDomains:
+            - example.com
