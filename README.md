@@ -81,7 +81,7 @@ spec:
   appLauncherVisible: true
   type: self_hosted
   allowedIdps:
-    - "699d98642c564d2e855e9661899b7252"
+    - "0123456789abcdef0123456789abcdef"
   sessionDuration: 24h
   enableBindingCookie: false
   httpOnlyCookieAttribute: true
@@ -121,7 +121,7 @@ spec:
   # Note: Cloudflare requires a single IdP in allowedIdps when autoRedirectToIdentity is true
   autoRedirectToIdentity: false
   # allowedIdps:
-  #   - "699d98642c564d2e855e9661899b7252"
+  #   - "0123456789abcdef0123456789abcdef"
   logoUrl: "https://www.cloudflare.com/img/logo-web-badges/cf-logo-on-white-bg.svg"
   saasApp:
     authType: oidc
