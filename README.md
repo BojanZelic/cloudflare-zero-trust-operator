@@ -58,11 +58,13 @@ spec:
 ## Features
 Currently in Project scope
 - [x] Manage Cloudflare Access Groups
-- [x] Manage Cloudflare Access Applications
+- [x] Manage Cloudflare Access Applications (Self-Hosted & SaaS OIDC)
 - [x] Manage Cloudflare Access Tokens
 
 
 ## Complete Example
+
+### Self-Hosted Application
 
 ```yaml
 apiVersion: cloudflare.zelic.io/v1alpha1
@@ -103,6 +105,67 @@ spec:
           - name: my-okta-group
             identityProviderId: 10000000-0000-0000-0000-00000000000000
 ```
+
+### SaaS OIDC Application
+
+```yaml
+apiVersion: cloudflare.zelic.io/v1alpha1
+kind: CloudflareAccessApplication
+metadata:
+  name: my-oidc-app
+  namespace: default
+spec:
+  name: My OIDC SaaS App
+  type: saas
+  appLauncherVisible: true
+  # Note: Cloudflare requires a single IdP in allowedIdps when autoRedirectToIdentity is true
+  autoRedirectToIdentity: false
+  # allowedIdps:
+  #   - "699d98642c564d2e855e9661899b7252"
+  logoUrl: "https://www.cloudflare.com/img/logo-web-badges/cf-logo-on-white-bg.svg"
+  saasApp:
+    authType: oidc
+    appLauncherUrl: https://app.example.com
+    redirectUris:
+      - https://app.example.com/auth/oidc/callback
+    grantTypes:
+      - authorization_code
+      - authorization_code_with_pkce
+    scopes:
+      - openid
+      - email
+      - profile
+    accessTokenLifetime: 1h
+    allowPkceWithoutClientSecret: false
+    groupFilterRegex: ""
+    refreshTokenOptions:
+      lifetime: 7d
+    customClaims:
+      - name: role
+        scope: profile
+        required: false
+        source:
+          name: roles
+    secretTemplate:
+      metadata:
+        name: my-oidc-app-secret
+        labels:
+          app.kubernetes.io/part-of: my-app
+      clientIdKey: clientId
+      clientSecretKey: clientSecret
+      issuerKey: issuer
+      discoveryUrlKey: discoveryUrl
+  policies:
+    - name: Allow Example Users
+      decision: allow
+      include:
+        - emailDomains:
+            - example.com
+```
+
+For `type: saas` applications, the operator creates and owns a Kubernetes `Secret` (named after the CR unless overridden by `spec.saasApp.secretTemplate.metadata.name`) containing `clientId`, `clientSecret`, `issuer`, `discoveryUrl`, `authorizationEndpoint`, `tokenEndpoint`, `jwksEndpoint`, `userinfoEndpoint`, `applicationId`, and `publicKey` (when returned by Cloudflare). It also populates `status.clientId`, `status.issuer`, `status.discoveryUrl`, and `status.secretRef`.
+
+> **Note:** Cloudflare only returns `client_secret` once on creation. The operator persists it immediately before reconciling policies and preserves it across subsequent updates.
 
 ## Advanced Usage
 
@@ -169,15 +232,6 @@ secretGenerator:
     - CLOUDFLARE_ACCOUNT_ID=""
     - CLOUDFLARE_API_TOKEN=""
 ```
-
-## Compatability
-
-This provider's versions are able to install and manage the following versions of Kubernetes:
-
-|                                                | v1.22 - v1.31 | 
-| ---------------------------------------------- | ----- | 
-| Cloudflare Zero Trust Operator v0.0.1-current  | ✓     |
-
 
 ## Local Development
 

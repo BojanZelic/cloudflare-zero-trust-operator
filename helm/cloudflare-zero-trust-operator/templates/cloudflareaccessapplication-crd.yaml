@@ -561,6 +561,146 @@ spec:
                   - name
                   type: object
                 type: array
+              saasApp:
+                description: SaaSApp configures a Cloudflare Access SaaS application
+                  (when type is "saas").
+                properties:
+                  accessTokenLifetime:
+                    description: The lifetime of the OIDC access token after creation
+                      (1m to 24h).
+                    type: string
+                  allowPkceWithoutClientSecret:
+                    description: If client secret should not be required on the token
+                      endpoint when authorization_code_with_pkce grant is used.
+                    type: boolean
+                  appLauncherUrl:
+                    description: The URL where this application's tile redirects users.
+                    type: string
+                  authType:
+                    default: oidc
+                    description: Authentication protocol used for the SaaS app. Currently
+                      only "oidc" is supported.
+                    enum:
+                    - oidc
+                    type: string
+                  customClaims:
+                    description: Custom claims to include in OIDC tokens.
+                    items:
+                      description: OIDCCustomClaim configures a custom claim in an OIDC
+                        token.
+                      properties:
+                        name:
+                          description: The name of the claim.
+                          type: string
+                        required:
+                          description: If the claim is required when building an OIDC
+                            token.
+                          type: boolean
+                        scope:
+                          description: The scope of the claim.
+                          enum:
+                          - groups
+                          - profile
+                          - email
+                          - openid
+                          type: string
+                        source:
+                          description: The source of the claim value.
+                          properties:
+                            name:
+                              description: The name of the IdP claim.
+                              type: string
+                            nameByIdp:
+                              additionalProperties:
+                                type: string
+                              description: A mapping from IdP ID to claim name.
+                              type: object
+                          type: object
+                      required:
+                      - name
+                      type: object
+                    type: array
+                  grantTypes:
+                    default:
+                    - authorization_code
+                    description: The OIDC flows supported by this application.
+                    items:
+                      type: string
+                    type: array
+                  groupFilterRegex:
+                    description: A regex to filter Cloudflare groups returned in ID
+                      token and userinfo endpoint.
+                    type: string
+                  hybridAndImplicitOptions:
+                    description: Options for hybrid and implicit OIDC flows.
+                    properties:
+                      returnAccessTokenFromAuthorizationEndpoint:
+                        description: If an access token should be returned from the
+                          OIDC Authorization endpoint.
+                        type: boolean
+                      returnIdTokenFromAuthorizationEndpoint:
+                        description: If an ID token should be returned from the OIDC
+                          Authorization endpoint.
+                        type: boolean
+                    type: object
+                  redirectUris:
+                    description: The permitted URLs for Cloudflare to return authorization
+                      codes and tokens.
+                    items:
+                      type: string
+                    type: array
+                  refreshTokenOptions:
+                    description: Options for refresh tokens.
+                    properties:
+                      lifetime:
+                        description: How long a refresh token will be valid for after
+                          creation (e.g. "1h", "7d"). Must be longer than 1m.
+                        type: string
+                    type: object
+                  scopes:
+                    default:
+                    - openid
+                    - email
+                    - profile
+                    description: The user information scopes shared with the application.
+                    items:
+                      type: string
+                    type: array
+                  secretTemplate:
+                    default:
+                      metadata: {}
+                    description: Template to apply for the generated Kubernetes Secret
+                      containing OIDC credentials.
+                    properties:
+                      clientIdKey:
+                        default: clientId
+                        description: Key that stores the OIDC client ID. Defaults to
+                          "clientId".
+                        type: string
+                      clientSecretKey:
+                        default: clientSecret
+                        description: Key that stores the OIDC client secret. Defaults
+                          to "clientSecret".
+                        type: string
+                      discoveryUrlKey:
+                        default: discoveryUrl
+                        description: Key that stores the OIDC discovery URL. Defaults
+                          to "discoveryUrl".
+                        type: string
+                      issuerKey:
+                        default: issuer
+                        description: Key that stores the OIDC issuer URL. Defaults to
+                          "issuer".
+                        type: string
+                      metadata:
+                        description: |-
+                          Standard object's metadata.
+                          More info: https://git.k8s.io/community/contributors/devel/api-conventions.md#metadata
+                        nullable: true
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                    type: object
+                type: object
               sessionDuration:
                 default: 24h
                 description: SessionDuration is the length of the session duration.
@@ -570,7 +710,6 @@ spec:
                 description: The application type. defaults to "self_hosted"
                 type: string
             required:
-            - domain
             - name
             type: object
           status:
@@ -578,6 +717,9 @@ spec:
               of CloudflareAccessApplication.
             properties:
               accessApplicationId:
+                type: string
+              clientId:
+                description: ClientID is the OIDC client ID for SaaS applications.
                 type: string
               conditions:
                 description: Conditions store the status conditions of the CloudflareAccessApplication
@@ -639,6 +781,45 @@ spec:
               createdAt:
                 format: date-time
                 type: string
+              discoveryUrl:
+                description: DiscoveryURL is the OIDC well-known discovery URL for SaaS
+                  applications.
+                type: string
+              issuer:
+                description: Issuer is the OIDC issuer URL for SaaS applications.
+                type: string
+              secretRef:
+                description: SecretRef is the reference to the generated Secret for
+                  SaaS OIDC applications.
+                nullable: true
+                properties:
+                  clientIdKey:
+                    description: Key that stores the OIDC client ID.
+                    type: string
+                  clientSecretKey:
+                    description: Key that stores the OIDC client secret.
+                    type: string
+                  discoveryUrlKey:
+                    description: Key that stores the OIDC discovery URL.
+                    type: string
+                  issuerKey:
+                    description: Key that stores the OIDC issuer URL.
+                    type: string
+                  reference:
+                    description: Reference to the secret.
+                    properties:
+                      name:
+                        default: ""
+                        description: |-
+                          Name of the referent.
+                          This field is effectively required, but due to backwards compatibility is
+                          allowed to be empty. Instances of this type with an empty value here are
+                          almost certainly wrong.
+                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                        type: string
+                    type: object
+                    x-kubernetes-map-type: atomic
+                type: object
               updatedAt:
                 format: date-time
                 type: string

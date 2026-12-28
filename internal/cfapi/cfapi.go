@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/bojanzelic/cloudflare-zero-trust-operator/internal/cfcollections"
@@ -316,6 +317,11 @@ func parseAccessApplicationFromRaw(
 	bindingCookie := enableBindingCookie
 	httpOnlyCookie := httpOnlyCookieAttribute
 
+	var saasApp *cftypes.SaaSApp
+	if appType == zero_trust.ApplicationTypeSaaS || gjson.Get(rawJSON, "saas_app").Exists() {
+		saasApp = parseSaaSAppFromRaw(rawJSON)
+	}
+
 	return cftypes.AccessApplication{
 		ID:                      id,
 		Name:                    name,
@@ -328,10 +334,101 @@ func parseAccessApplicationFromRaw(
 		EnableBindingCookie:     &bindingCookie,
 		HttpOnlyCookieAttribute: &httpOnlyCookie,
 		LogoURL:                 logoURL,
+		SaaSApp:                 saasApp,
 		CreatedAt:               createdAt,
 		UpdatedAt:               updatedAt,
 		PolicyIDs:               policyIDs,
 	}
+}
+
+func parseSaaSAppFromRaw(rawJSON string) *cftypes.SaaSApp {
+	res := gjson.Get(rawJSON, "saas_app")
+	if !res.Exists() || !res.IsObject() {
+		return nil
+	}
+
+	s := &cftypes.SaaSApp{
+		AuthType:         res.Get("auth_type").String(),
+		AppLauncherURL:   res.Get("app_launcher_url").String(),
+		GroupFilterRegex: res.Get("group_filter_regex").String(),
+		ClientID:         res.Get("client_id").String(),
+		ClientSecret:     res.Get("client_secret").String(),
+		PublicKey:        res.Get("public_key").String(),
+	}
+
+	if v := res.Get("access_token_lifetime"); v.Exists() {
+		s.AccessTokenLifetime = v.String()
+	}
+	if v := res.Get("allow_pkce_without_client_secret"); v.Exists() {
+		b := v.Bool()
+		s.AllowPKCEWithoutClientSecret = &b
+	}
+
+	if v := res.Get("redirect_uris"); v.IsArray() {
+		for _, item := range v.Array() {
+			s.RedirectURIs = append(s.RedirectURIs, item.String())
+		}
+	}
+	if v := res.Get("grant_types"); v.IsArray() {
+		for _, item := range v.Array() {
+			s.GrantTypes = append(s.GrantTypes, item.String())
+		}
+	}
+	if v := res.Get("scopes"); v.IsArray() {
+		for _, item := range v.Array() {
+			s.Scopes = append(s.Scopes, item.String())
+		}
+	}
+
+	if v := res.Get("refresh_token_options"); v.Exists() && v.IsObject() {
+		s.RefreshTokenOptions = &cftypes.OIDCRefreshTokenOptions{
+			Lifetime: v.Get("lifetime").String(),
+		}
+	}
+
+	if v := res.Get("hybrid_and_implicit_options"); v.Exists() && v.IsObject() {
+		opts := &cftypes.OIDCHybridAndImplicitOptions{}
+		if idTok := v.Get("return_id_token_from_authorization_endpoint"); idTok.Exists() {
+			b := idTok.Bool()
+			opts.ReturnIDTokenFromAuthorizationEndpoint = &b
+		}
+		if accTok := v.Get("return_access_token_from_authorization_endpoint"); accTok.Exists() {
+			b := accTok.Bool()
+			opts.ReturnAccessTokenFromAuthorizationEndpoint = &b
+		}
+		s.HybridAndImplicitOptions = opts
+	}
+
+	if v := res.Get("custom_claims"); v.IsArray() {
+		for _, item := range v.Array() {
+			claim := cftypes.OIDCCustomClaim{
+				Name:  item.Get("name").String(),
+				Scope: item.Get("scope").String(),
+			}
+			if req := item.Get("required"); req.Exists() {
+				b := req.Bool()
+				claim.Required = &b
+			}
+			if src := item.Get("source"); src.Exists() && src.IsObject() {
+				cfSrc := &cftypes.OIDCCustomClaimSource{
+					Name: src.Get("name").String(),
+				}
+				if byIdp := src.Get("name_by_idp"); byIdp.Exists() && byIdp.IsObject() {
+					m := map[string]string{}
+					byIdp.ForEach(func(k, val gjson.Result) bool {
+						m[k.String()] = val.String()
+
+						return true
+					})
+					cfSrc.NameByIdP = m
+				}
+				claim.Source = cfSrc
+			}
+			s.CustomClaims = append(s.CustomClaims, claim)
+		}
+	}
+
+	return s
 }
 
 func (a *API) AccessApplications(ctx context.Context) ([]cftypes.AccessApplication, error) {
@@ -379,6 +476,39 @@ func (a *API) FindAccessApplicationByDomain(ctx context.Context, domain string) 
 	return nil, nil
 }
 
+// FindAccessApplicationByNameAndType finds an Access application matching both name and type.
+func (a *API) FindAccessApplicationByNameAndType(ctx context.Context, name string, appType cftypes.AccessApplicationType) (*cftypes.AccessApplication, error) {
+	apps, err := a.AccessApplications(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	for i := range apps {
+		if apps[i].Name == name && apps[i].Type == appType {
+			return &apps[i], nil
+		}
+	}
+
+	return nil, nil
+}
+
+// GetOrganizationAuthDomain returns the Zero Trust organization's auth domain (without scheme or trailing slash).
+func (a *API) GetOrganizationAuthDomain(ctx context.Context) (string, error) {
+	res, err := a.client.ZeroTrust.Organizations.List(ctx, zero_trust.OrganizationListParams{
+		AccountID: cloudflare.F(a.CFAccountID),
+	})
+	if err != nil {
+		return "", errors.Wrap(err, "unable to get zero trust organization")
+	}
+
+	authDomain := strings.TrimSpace(res.AuthDomain)
+	authDomain = strings.TrimPrefix(authDomain, "https://")
+	authDomain = strings.TrimPrefix(authDomain, "http://")
+	authDomain = strings.TrimRight(authDomain, "/")
+
+	return authDomain, nil
+}
+
 func (a *API) AccessApplication(ctx context.Context, accessApplicationID string) (cftypes.AccessApplication, error) {
 	res, err := a.client.ZeroTrust.Access.Applications.Get(ctx, accessApplicationID, zero_trust.AccessApplicationGetParams{
 		AccountID: cloudflare.F(a.CFAccountID),
@@ -402,10 +532,120 @@ func (a *API) AccessApplication(ctx context.Context, accessApplicationID string)
 	), nil
 }
 
+func buildOIDCSaaSAppParam(s *cftypes.SaaSApp) zero_trust.OIDCSaaSAppParam {
+	authType := zero_trust.OIDCSaaSAppAuthTypeOIDC
+	if s != nil && strings.TrimSpace(s.AuthType) != "" {
+		authType = zero_trust.OIDCSaaSAppAuthType(s.AuthType)
+	}
+
+	param := zero_trust.OIDCSaaSAppParam{
+		AuthType: cloudflare.F(authType),
+	}
+
+	if s == nil {
+		return param
+	}
+
+	if len(s.RedirectURIs) > 0 {
+		param.RedirectURIs = cloudflare.F(s.RedirectURIs)
+	}
+	if len(s.GrantTypes) > 0 {
+		grants := make([]zero_trust.OIDCSaaSAppGrantType, 0, len(s.GrantTypes))
+		for _, g := range s.GrantTypes {
+			grants = append(grants, zero_trust.OIDCSaaSAppGrantType(g))
+		}
+		param.GrantTypes = cloudflare.F(grants)
+	}
+	if len(s.Scopes) > 0 {
+		scopes := make([]zero_trust.OIDCSaaSAppScope, 0, len(s.Scopes))
+		for _, sc := range s.Scopes {
+			scopes = append(scopes, zero_trust.OIDCSaaSAppScope(sc))
+		}
+		param.Scopes = cloudflare.F(scopes)
+	}
+	if s.AppLauncherURL != "" {
+		param.AppLauncherURL = cloudflare.F(s.AppLauncherURL)
+	}
+	if s.AccessTokenLifetime != "" {
+		param.AccessTokenLifetime = cloudflare.F(s.AccessTokenLifetime)
+	}
+	if s.AllowPKCEWithoutClientSecret != nil {
+		param.AllowPKCEWithoutClientSecret = cloudflare.F(*s.AllowPKCEWithoutClientSecret)
+	}
+	if s.GroupFilterRegex != "" {
+		param.GroupFilterRegex = cloudflare.F(s.GroupFilterRegex)
+	}
+	if s.RefreshTokenOptions != nil && s.RefreshTokenOptions.Lifetime != "" {
+		param.RefreshTokenOptions = cloudflare.F(zero_trust.OIDCSaaSAppRefreshTokenOptionsParam{
+			Lifetime: cloudflare.F(s.RefreshTokenOptions.Lifetime),
+		})
+	}
+	if s.HybridAndImplicitOptions != nil {
+		opts := zero_trust.OIDCSaaSAppHybridAndImplicitOptionsParam{}
+		if s.HybridAndImplicitOptions.ReturnIDTokenFromAuthorizationEndpoint != nil {
+			opts.ReturnIDTokenFromAuthorizationEndpoint = cloudflare.F(*s.HybridAndImplicitOptions.ReturnIDTokenFromAuthorizationEndpoint)
+		}
+		if s.HybridAndImplicitOptions.ReturnAccessTokenFromAuthorizationEndpoint != nil {
+			opts.ReturnAccessTokenFromAuthorizationEndpoint = cloudflare.F(*s.HybridAndImplicitOptions.ReturnAccessTokenFromAuthorizationEndpoint)
+		}
+		param.HybridAndImplicitOptions = cloudflare.F(opts)
+	}
+	if len(s.CustomClaims) > 0 {
+		claims := make([]zero_trust.OIDCSaaSAppCustomClaimParam, 0, len(s.CustomClaims))
+		for _, cl := range s.CustomClaims {
+			cp := zero_trust.OIDCSaaSAppCustomClaimParam{
+				Name: cloudflare.F(cl.Name),
+			}
+			if cl.Required != nil {
+				cp.Required = cloudflare.F(*cl.Required)
+			}
+			if cl.Scope != "" {
+				cp.Scope = cloudflare.F(zero_trust.OIDCSaaSAppCustomClaimsScope(cl.Scope))
+			}
+			if cl.Source != nil {
+				src := zero_trust.OIDCSaaSAppCustomClaimsSourceParam{}
+				if cl.Source.Name != "" {
+					src.Name = cloudflare.F(cl.Source.Name)
+				}
+				if len(cl.Source.NameByIdP) > 0 {
+					src.NameByIdP = cloudflare.F(cl.Source.NameByIdP)
+				}
+				cp.Source = cloudflare.F(src)
+			}
+			claims = append(claims, cp)
+		}
+		param.CustomClaims = cloudflare.F(claims)
+	}
+
+	return param
+}
+
 func buildNewAccessApplicationBody(ag cftypes.AccessApplication) zero_trust.AccessApplicationNewParamsBodyUnion {
 	appType := ag.Type
 	if appType == "" {
 		appType = zero_trust.ApplicationTypeSelfHosted
+	}
+
+	if appType == zero_trust.ApplicationTypeSaaS {
+		body := zero_trust.AccessApplicationNewParamsBodySaaSApplication{
+			Type:    cloudflare.F(appType),
+			Name:    cloudflare.F(ag.Name),
+			SaaSApp: cloudflare.F[zero_trust.AccessApplicationNewParamsBodySaaSApplicationSaaSAppUnion](buildOIDCSaaSAppParam(ag.SaaSApp)),
+		}
+		if ag.AllowedIdps != nil {
+			body.AllowedIdPs = cloudflare.F(ag.AllowedIdps)
+		}
+		if ag.AppLauncherVisible != nil {
+			body.AppLauncherVisible = cloudflare.F(*ag.AppLauncherVisible)
+		}
+		if ag.AutoRedirectToIdentity != nil {
+			body.AutoRedirectToIdentity = cloudflare.F(*ag.AutoRedirectToIdentity)
+		}
+		if ag.LogoURL != "" {
+			body.LogoURL = cloudflare.F(ag.LogoURL)
+		}
+
+		return body
 	}
 
 	if appType == zero_trust.ApplicationTypeSelfHosted {
@@ -473,6 +713,38 @@ func buildUpdateAccessApplicationBody(ag cftypes.AccessApplication, setPolicies 
 	appType := ag.Type
 	if appType == "" {
 		appType = zero_trust.ApplicationTypeSelfHosted
+	}
+
+	if appType == zero_trust.ApplicationTypeSaaS {
+		body := zero_trust.AccessApplicationUpdateParamsBodySaaSApplication{
+			Type:    cloudflare.F(appType),
+			Name:    cloudflare.F(ag.Name),
+			SaaSApp: cloudflare.F[zero_trust.AccessApplicationUpdateParamsBodySaaSApplicationSaaSAppUnion](buildOIDCSaaSAppParam(ag.SaaSApp)),
+		}
+		if ag.AllowedIdps != nil {
+			body.AllowedIdPs = cloudflare.F(ag.AllowedIdps)
+		}
+		if ag.AppLauncherVisible != nil {
+			body.AppLauncherVisible = cloudflare.F(*ag.AppLauncherVisible)
+		}
+		if ag.AutoRedirectToIdentity != nil {
+			body.AutoRedirectToIdentity = cloudflare.F(*ag.AutoRedirectToIdentity)
+		}
+		if ag.LogoURL != "" {
+			body.LogoURL = cloudflare.F(ag.LogoURL)
+		}
+		if setPolicies {
+			links := make([]zero_trust.AccessApplicationUpdateParamsBodySaaSApplicationPolicyUnion, 0, len(policyIDs))
+			for i, id := range policyIDs {
+				links = append(links, zero_trust.AccessApplicationUpdateParamsBodySaaSApplicationPoliciesAccessAppPolicyLink{
+					ID:         cloudflare.F(id),
+					Precedence: cloudflare.F(int64(i + 1)),
+				})
+			}
+			body.Policies = cloudflare.F(links)
+		}
+
+		return body
 	}
 
 	if appType == zero_trust.ApplicationTypeSelfHosted {

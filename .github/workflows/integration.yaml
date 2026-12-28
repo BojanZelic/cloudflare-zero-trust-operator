@@ -1,7 +1,9 @@
 name: Integration Tests
 on:
-  pull_request_target:
+  pull_request:
     types:
+      - opened
+      - reopened
       - labeled
       - synchronize
     branches:
@@ -11,41 +13,26 @@ on:
       - 'main'
     tags:
       - '*'
-      
-concurrency: 
+
+concurrency:
   group: integration_tests
-  
+
 jobs:
   integration-tests:
     runs-on: ubuntu-latest
     name: Integration Tests
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'safe to test'))
     steps:
     - name: Checkout Repository
-      if: github.event_name != 'pull_request_target'
       uses: actions/checkout@3df4ab11eba7bda6032a0b82a6bb43b11571feac # v4
-    - name: Checkout Repository PR
-      if: github.event_name == 'pull_request_target'
-      uses: actions/checkout@3df4ab11eba7bda6032a0b82a6bb43b11571feac # v4
-      with:
-        fetch-depth: 2
-        ref: "refs/pull/${{ github.event.number }}/merge"
     - uses: actions/setup-go@v4
       with:
         go-version: '1.26'
     - run: make integration-test
-      if: github.event_name == 'push' || (github.event_name == 'pull_request_target' && contains(github.event.pull_request.labels.*.name, 'safe to test'))
       env:
         CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
     - name: Upload coverage to Codecov
-      if: github.event_name == 'pull_request_target'
-      uses: codecov/codecov-action@v5
-      with:
-        token: ${{ secrets.CODECOV_TOKEN }}
-        override_pr: ${{ github.event.number }}
-        override_commit: ${{ github.event.pull_request.head.sha }}
-    - name: Upload coverage to Codecov
-      if: github.event_name != 'pull_request_target'
       uses: codecov/codecov-action@v5
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
