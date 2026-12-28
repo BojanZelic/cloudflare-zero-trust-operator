@@ -4,7 +4,7 @@ on:
     tags:
       - "[0-9]+.[0-9]+.[0-9]+"
 env:
-    GO_VERSION: 1.22
+    GO_VERSION: 1.26
 jobs:
   docker:
     name: Goreleaser
@@ -12,6 +12,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3df4ab11eba7bda6032a0b82a6bb43b11571feac # v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v4
@@ -22,6 +24,6 @@ jobs:
         uses: goreleaser/goreleaser-action@v5
         with:
           version: latest
-          args: release --rm-dist --timeout 2h
+          args: release --clean --timeout 2h
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

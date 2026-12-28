@@ -24,3 +24,6 @@ archives:
 
 checksum:
     name_template: "checksum.txt"
+
+changelog:
+    use: github-native
