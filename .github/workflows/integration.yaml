@@ -13,6 +13,16 @@ on:
       - 'main'
     tags:
       - '*'
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Pull request number to test'
+        required: true
+        type: string
+      head_sha:
+        description: 'Reviewed HEAD commit SHA of the pull request'
+        required: true
+        type: string
 
 concurrency:
   group: integration_tests
@@ -21,10 +31,26 @@ jobs:
   integration-tests:
     runs-on: ubuntu-latest
     name: Integration Tests
-    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'safe to test'))
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'safe to test'))
     steps:
     - name: Checkout Repository
+      if: github.event_name != 'workflow_dispatch'
       uses: actions/checkout@3df4ab11eba7bda6032a0b82a6bb43b11571feac # v4
+    - name: Checkout Reviewed Pull Request
+      if: github.event_name == 'workflow_dispatch'
+      uses: actions/checkout@3df4ab11eba7bda6032a0b82a6bb43b11571feac # v4
+      with:
+        ref: "refs/pull/${{ inputs.pr_number }}/head"
+    - name: Verify Reviewed Commit SHA
+      if: github.event_name == 'workflow_dispatch'
+      env:
+        EXPECTED_SHA: ${{ inputs.head_sha }}
+      run: |
+        ACTUAL_SHA="$(git rev-parse HEAD)"
+        if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+          echo "ERROR: PR HEAD ($ACTUAL_SHA) does not match reviewed head_sha ($EXPECTED_SHA)."
+          exit 1
+        fi
     - uses: actions/setup-go@v4
       with:
         go-version: '1.26'
@@ -33,6 +59,14 @@ jobs:
         CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
     - name: Upload coverage to Codecov
+      if: github.event_name != 'workflow_dispatch'
       uses: codecov/codecov-action@v5
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
+    - name: Upload coverage to Codecov (PR)
+      if: github.event_name == 'workflow_dispatch'
+      uses: codecov/codecov-action@v5
+      with:
+        token: ${{ secrets.CODECOV_TOKEN }}
+        override_pr: ${{ inputs.pr_number }}
+        override_commit: ${{ inputs.head_sha }}
