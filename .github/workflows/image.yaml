@@ -1,7 +1,9 @@
 name: Build Image
 on:
-  pull_request_target:
+  pull_request:
     types:
+      - opened
+      - reopened
       - labeled
       - synchronize
     branches:
@@ -16,6 +18,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'safe to test'))
     strategy:
       matrix:
         build: [
@@ -28,14 +31,7 @@ jobs:
 
     steps:
       - name: Checkout Repository
-        if: github.event_name != 'pull_request_target'
         uses: actions/checkout@3df4ab11eba7bda6032a0b82a6bb43b11571feac # v4
-      - name: Checkout Repository PR
-        if: github.event_name == 'pull_request_target'
-        uses: actions/checkout@3df4ab11eba7bda6032a0b82a6bb43b11571feac # v4
-        with:
-          fetch-depth: 2
-          ref: "refs/pull/${{ github.event.number }}/merge"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -66,7 +62,6 @@ jobs:
 
       # For pull requests, build and push platform-specific images
       - name: Build and push Docker image
-        if: github.event_name == 'push' || (github.event_name == 'pull_request_target' && contains(github.event.pull_request.labels.*.name, 'safe to test'))
         uses: docker/build-push-action@v5
         with:
           context: .
@@ -84,7 +79,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       packages: write
-    if: github.event_name == 'push' || (github.event_name == 'pull_request_target' && contains(github.event.pull_request.labels.*.name, 'safe to test'))
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'safe to test'))
     steps:
       - name: Log in to the Container registry
         uses: docker/login-action@v3
