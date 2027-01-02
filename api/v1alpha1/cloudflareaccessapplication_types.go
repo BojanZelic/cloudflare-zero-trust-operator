@@ -17,6 +17,8 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"fmt"
+
 	"github.com/bojanzelic/cloudflare-zero-trust-operator/internal/cfcollections"
 	"github.com/bojanzelic/cloudflare-zero-trust-operator/internal/cftypes"
 	corev1 "k8s.io/api/core/v1"
@@ -278,14 +280,29 @@ type SaaSSecretRef struct {
 	DiscoveryURLKey string `json:"discoveryUrlKey,omitempty"`
 }
 
+// CloudflareAccessPolicy defines an inline Access policy or a reference to a reusable Access policy.
 type CloudflareAccessPolicy struct {
+	// ID of an existing Cloudflare Access reusable policy.
+	// Cannot be used with valueFrom or inline policy fields.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	Value string `json:"value,omitempty"`
+
+	// Reference to a CloudflareAccessReusablePolicy CR.
+	// Cannot be used with value or inline policy fields.
+	// +optional
+	ValueFrom *AccessReusablePolicyReference `json:"valueFrom,omitempty"`
+
 	// Name of the Cloudflare Access Policy
-	Name string `json:"name"`
+	// +optional
+	Name string `json:"name,omitempty"`
 
 	// Decision ex: allow, deny, non_identity, bypass - defaults to allow
-	Decision string `json:"decision"`
+	// +optional
+	Decision string `json:"decision,omitempty"`
 
 	// Rules evaluated with an OR logical operator. A user needs to meet only one of the Include rules.
+	// +optional
 	Include []CloudFlareAccessGroupRule `json:"include,omitempty"`
 
 	// Rules evaluated with an AND logical operator. To match the policy, a user must meet all of the Require rules.
@@ -295,6 +312,36 @@ type CloudflareAccessPolicy struct {
 	// Rules evaluated with a NOT logical operator. To match the policy, a user cannot meet any of the Exclude rules.
 	// +optional
 	Exclude []CloudFlareAccessGroupRule `json:"exclude,omitempty"`
+}
+
+// IsReference returns true when this entry references an existing reusable policy instead of defining one inline.
+func (c CloudflareAccessPolicy) IsReference() bool {
+	return c.Value != "" || c.ValueFrom != nil
+}
+
+// Validate checks that a policy entry specifies either a reusable policy reference or an inline policy definition.
+func (c CloudflareAccessPolicy) Validate() error {
+	if c.Value != "" && c.ValueFrom != nil {
+		return fmt.Errorf("value and valueFrom are mutually exclusive")
+	}
+
+	hasInline := c.Name != "" || c.Decision != "" || len(c.Include) > 0 || len(c.Require) > 0 || len(c.Exclude) > 0
+	if c.IsReference() {
+		if hasInline {
+			return fmt.Errorf("inline policy fields (name, decision, include, require, exclude) cannot be set when value or valueFrom is specified")
+		}
+		if c.ValueFrom != nil && c.ValueFrom.Name == "" {
+			return fmt.Errorf("valueFrom.name must be specified")
+		}
+
+		return nil
+	}
+
+	if c.Name == "" || c.Decision == "" {
+		return fmt.Errorf("either value/valueFrom or both name and decision must be specified")
+	}
+
+	return nil
 }
 
 func (c CloudflareAccessPolicy) GetInclude() []CloudFlareAccessGroupRule {
@@ -311,10 +358,43 @@ func (c CloudflareAccessPolicy) GetRequire() []CloudFlareAccessGroupRule {
 
 type CloudflareAccessPolicyList []CloudflareAccessPolicy
 
+// Validate validates every policy entry in the list.
+func (aps CloudflareAccessPolicyList) Validate() error {
+	for i, policy := range aps {
+		if err := policy.Validate(); err != nil {
+			return fmt.Errorf("spec.policies[%d]: %w", i, err)
+		}
+	}
+
+	return nil
+}
+
+// HasReferences returns true if any entry in the policy list references a reusable policy.
+func (aps CloudflareAccessPolicyList) HasReferences() bool {
+	for _, policy := range aps {
+		if policy.IsReference() {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (aps CloudflareAccessPolicyList) ToCloudflare() cfcollections.AccessPolicyCollection {
 	ret := cfcollections.AccessPolicyCollection{}
 
 	for i, policy := range aps {
+		if policy.IsReference() {
+			ret = append(ret, cftypes.AccessPolicy{
+				ID:         policy.Value,
+				Precedence: i + 1,
+				Reusable:   true,
+				Referenced: true,
+			})
+
+			continue
+		}
+
 		transformed := cftypes.AccessPolicy{
 			Name:       policy.Name,
 			Precedence: i + 1,
@@ -366,6 +446,14 @@ type CloudflareAccessApplicationStatus struct {
 	// +optional
 	// +nullable
 	SecretRef *SaaSSecretRef `json:"secretRef,omitempty"`
+
+	// ManagedPolicyIDs tracks reusable policy IDs created and owned inline by this application.
+	// +optional
+	ManagedPolicyIDs []string `json:"managedPolicyIds,omitempty"`
+
+	// ReferencedPolicyIDs tracks reusable policy IDs referenced via value or valueFrom.
+	// +optional
+	ReferencedPolicyIDs []string `json:"referencedPolicyIds,omitempty"`
 
 	// Conditions store the status conditions of the CloudflareAccessApplication
 	// +operator-sdk:csv:customresourcedefinitions:type=status

@@ -95,6 +95,7 @@ type AccessPolicy struct {
 	Exclude                      []interface{}
 	Require                      []interface{}
 	Reusable                     bool
+	Referenced                   bool
 	AppCount                     int64
 	IsolationRequired            *bool
 	SessionDuration              *string

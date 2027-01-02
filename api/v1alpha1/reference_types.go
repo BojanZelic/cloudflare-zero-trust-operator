@@ -70,3 +70,22 @@ type ServiceTokenReference struct {
 func (g *ServiceTokenReference) ToNamespacedName() types.NamespacedName {
 	return types.NamespacedName{Namespace: g.Namespace, Name: g.Name}
 }
+
+type AccessReusablePolicyReference struct {
+	// `namespace` is the namespace of the CloudflareAccessReusablePolicy.
+	// Defaults to the referencing CloudflareAccessApplication's namespace when omitted.
+	// +optional
+	Namespace string `json:"namespace,omitempty" protobuf:"bytes,1,opt,name=namespace"`
+	// `name` is the name of the CloudflareAccessReusablePolicy.
+	// Required
+	Name string `json:"name" protobuf:"bytes,2,opt,name=name"`
+}
+
+func (p *AccessReusablePolicyReference) ToNamespacedName(defaultNamespace string) types.NamespacedName {
+	ns := p.Namespace
+	if ns == "" {
+		ns = defaultNamespace
+	}
+
+	return types.NamespacedName{Namespace: ns, Name: p.Name}
+}

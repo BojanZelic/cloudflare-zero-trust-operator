@@ -1,0 +1,12 @@
+apiVersion: cloudflare.zelic.io/v1alpha1
+kind: CloudflareAccessReusablePolicy
+metadata:
+  name: reusable-policy-example
+  annotations:
+    cloudflare.zelic.io/prevent-destroy: "true"
+spec:
+  name: my reusable policy
+  decision: allow
+  include:
+    - emails:
+        - testemail1@domain.com

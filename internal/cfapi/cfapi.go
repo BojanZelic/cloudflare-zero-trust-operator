@@ -903,7 +903,22 @@ func (a *API) SetAccessApplicationPolicies(ctx context.Context, ag cftypes.Acces
 }
 
 func (a *API) DeleteAccessApplication(ctx context.Context, appID string) error {
-	policies, _ := a.AccessPolicies(ctx, appID)
+	return a.DeleteAccessApplicationWithManagedPolicies(ctx, appID, nil, true, nil)
+}
+
+// DeleteAccessApplicationWithManagedPolicies deletes the application and then removes
+// orphaned app-managed reusable policies (never touching protected/referenced policies).
+func (a *API) DeleteAccessApplicationWithManagedPolicies(
+	ctx context.Context,
+	appID string,
+	managedPolicyIDs map[string]struct{},
+	legacyFallback bool,
+	protectedPolicyIDs map[string]struct{},
+) error {
+	var policies cfcollections.AccessPolicyCollection
+	if legacyFallback {
+		policies, _ = a.AccessPolicies(ctx, appID)
+	}
 
 	_, err := a.client.ZeroTrust.Access.Applications.Delete(ctx, appID, zero_trust.AccessApplicationDeleteParams{
 		AccountID: cloudflare.F(a.CFAccountID),
@@ -912,16 +927,59 @@ func (a *API) DeleteAccessApplication(ctx context.Context, appID string) error {
 		return errors.Wrap(err, "unable to delete access application")
 	}
 
-	for _, pol := range policies {
-		if pol.Reusable && pol.ID != "" {
-			polInfo, getErr := a.GetAccessPolicy(ctx, pol.ID)
-			if getErr == nil && polInfo.AppCount == 0 {
-				_ = a.DeleteAccessPolicy(ctx, pol.ID)
+	candidates := make(map[string]struct{})
+	for id := range managedPolicyIDs {
+		if id == "" {
+			continue
+		}
+		if _, protected := protectedPolicyIDs[id]; !protected {
+			candidates[id] = struct{}{}
+		}
+	}
+	if legacyFallback {
+		for _, pol := range policies {
+			if pol.Reusable && pol.ID != "" {
+				if _, protected := protectedPolicyIDs[pol.ID]; !protected {
+					candidates[pol.ID] = struct{}{}
+				}
 			}
 		}
 	}
 
+	for id := range candidates {
+		polInfo, getErr := a.GetAccessPolicy(ctx, id)
+		if getErr == nil && polInfo.AppCount == 0 {
+			_ = a.DeleteAccessPolicy(ctx, id)
+		}
+	}
+
 	return nil
+}
+
+func populatePolicyOptionalFields(dst *cftypes.AccessPolicy, rawJSON string) {
+	if rawJSON == "" {
+		return
+	}
+	if v := gjson.Get(rawJSON, "isolation_required"); v.Exists() {
+		b := v.Bool()
+		dst.IsolationRequired = &b
+	}
+	if v := gjson.Get(rawJSON, "purpose_justification_required"); v.Exists() {
+		b := v.Bool()
+		dst.PurposeJustificationRequired = &b
+	}
+	if v := gjson.Get(rawJSON, "purpose_justification_prompt"); v.Exists() {
+		s := v.String()
+		dst.PurposeJustificationPrompt = &s
+	}
+	if v := gjson.Get(rawJSON, "approval_required"); v.Exists() {
+		b := v.Bool()
+		dst.ApprovalRequired = &b
+	}
+	if v := gjson.Get(rawJSON, "session_duration"); v.Exists() {
+		s := v.String()
+		dst.SessionDuration = &s
+	}
 }
 
 func (a *API) AccessPolicies(ctx context.Context, appID string) (cfcollections.AccessPolicyCollection, error) {
@@ -934,7 +992,7 @@ func (a *API) AccessPolicies(ctx context.Context, appID string) (cfcollections.A
 		item := pager.Current()
 		raw := item.JSON.RawJSON()
 		createdAt, updatedAt := parseCreatedAndUpdated(raw)
-		policies = append(policies, cftypes.AccessPolicy{
+		policy := cftypes.AccessPolicy{
 			ID:         item.ID,
 			Name:       item.Name,
 			Precedence: int(item.Precedence),
@@ -946,11 +1004,47 @@ func (a *API) AccessPolicies(ctx context.Context, appID string) (cfcollections.A
 			Require:    parseRulesFromCloudflare(item.Require),
 			CreatedAt:  createdAt,
 			UpdatedAt:  updatedAt,
-		})
+		}
+		populatePolicyOptionalFields(&policy, raw)
+		policies = append(policies, policy)
 	}
 
 	if err := pager.Err(); err != nil {
 		return policies, errors.Wrap(err, "unable to get access policies")
+	}
+
+	return policies, nil
+}
+
+// AccountAccessPolicies lists all account-level reusable Access policies.
+func (a *API) AccountAccessPolicies(ctx context.Context) (cfcollections.AccessPolicyCollection, error) {
+	pager := a.client.ZeroTrust.Access.Policies.ListAutoPaging(ctx, zero_trust.AccessPolicyListParams{
+		AccountID: cloudflare.F(a.CFAccountID),
+	})
+
+	policies := cfcollections.AccessPolicyCollection{}
+	for pager.Next() {
+		item := pager.Current()
+		raw := item.JSON.RawJSON()
+		createdAt, updatedAt := parseCreatedAndUpdated(raw)
+		policy := cftypes.AccessPolicy{
+			ID:        item.ID,
+			Name:      item.Name,
+			Decision:  string(item.Decision),
+			Reusable:  bool(item.Reusable),
+			AppCount:  item.AppCount,
+			Include:   parseRulesFromCloudflare(item.Include),
+			Exclude:   parseRulesFromCloudflare(item.Exclude),
+			Require:   parseRulesFromCloudflare(item.Require),
+			CreatedAt: createdAt,
+			UpdatedAt: updatedAt,
+		}
+		populatePolicyOptionalFields(&policy, raw)
+		policies = append(policies, policy)
+	}
+
+	if err := pager.Err(); err != nil {
+		return policies, errors.Wrap(err, "unable to list account access policies")
 	}
 
 	return policies, nil
@@ -967,7 +1061,7 @@ func (a *API) GetAccessPolicy(ctx context.Context, policyID string) (cftypes.Acc
 	raw := res.JSON.RawJSON()
 	createdAt, updatedAt := parseCreatedAndUpdated(raw)
 
-	return cftypes.AccessPolicy{
+	policy := cftypes.AccessPolicy{
 		ID:        res.ID,
 		Name:      res.Name,
 		Decision:  string(res.Decision),
@@ -978,7 +1072,10 @@ func (a *API) GetAccessPolicy(ctx context.Context, policyID string) (cftypes.Acc
 		Require:   parseRulesFromCloudflare(res.Require),
 		CreatedAt: createdAt,
 		UpdatedAt: updatedAt,
-	}, nil
+	}
+	populatePolicyOptionalFields(&policy, raw)
+
+	return policy, nil
 }
 
 func (a *API) CreateAccessPolicy(ctx context.Context, ag cftypes.AccessPolicy) (cftypes.AccessPolicy, error) {
@@ -1035,7 +1132,7 @@ func (a *API) CreateAccessPolicy(ctx context.Context, ag cftypes.AccessPolicy) (
 	raw := res.JSON.RawJSON()
 	createdAt, updatedAt := parseCreatedAndUpdated(raw)
 
-	return cftypes.AccessPolicy{
+	policy := cftypes.AccessPolicy{
 		ID:         res.ID,
 		Name:       res.Name,
 		Precedence: ag.Precedence,
@@ -1047,7 +1144,10 @@ func (a *API) CreateAccessPolicy(ctx context.Context, ag cftypes.AccessPolicy) (
 		Require:    parseRulesFromCloudflare(res.Require),
 		CreatedAt:  createdAt,
 		UpdatedAt:  updatedAt,
-	}, nil
+	}
+	populatePolicyOptionalFields(&policy, raw)
+
+	return policy, nil
 }
 
 func (a *API) UpdateAccessPolicy(ctx context.Context, ag cftypes.AccessPolicy) (cftypes.AccessPolicy, error) {
@@ -1100,7 +1200,7 @@ func (a *API) UpdateAccessPolicy(ctx context.Context, ag cftypes.AccessPolicy) (
 	raw := res.JSON.RawJSON()
 	createdAt, updatedAt := parseCreatedAndUpdated(raw)
 
-	return cftypes.AccessPolicy{
+	policy := cftypes.AccessPolicy{
 		ID:         res.ID,
 		Name:       res.Name,
 		Precedence: ag.Precedence,
@@ -1112,7 +1212,10 @@ func (a *API) UpdateAccessPolicy(ctx context.Context, ag cftypes.AccessPolicy) (
 		Require:    parseRulesFromCloudflare(res.Require),
 		CreatedAt:  createdAt,
 		UpdatedAt:  updatedAt,
-	}, nil
+	}
+	populatePolicyOptionalFields(&policy, raw)
+
+	return policy, nil
 }
 
 func (a *API) DeleteAccessPolicy(ctx context.Context, policyID string) error {
