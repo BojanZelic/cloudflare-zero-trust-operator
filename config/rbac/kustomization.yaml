@@ -28,4 +28,6 @@ resources:
 - cloudflareservicetoken_viewer_role.yaml
 - cloudflareaccessgroup_editor_role.yaml
 - cloudflareaccessgroup_viewer_role.yaml
+- cloudflareaccessreusablepolicy_editor_role.yaml
+- cloudflareaccessreusablepolicy_viewer_role.yaml
 

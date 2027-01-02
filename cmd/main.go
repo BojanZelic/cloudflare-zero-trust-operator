@@ -158,6 +158,14 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "CloudflareAccessGroup")
 		os.Exit(1)
 	}
+	if err = (&controller.CloudflareAccessReusablePolicyReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		Helper: controllerHelper,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "CloudflareAccessReusablePolicy")
+		os.Exit(1)
+	}
 	if err = (&controller.CloudflareServiceTokenReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),

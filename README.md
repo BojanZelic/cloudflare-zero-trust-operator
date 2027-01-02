@@ -53,11 +53,33 @@ spec:
           - testemail1@domain.com
 ```
 
+```yaml
+apiVersion: cloudflare.zelic.io/v1alpha1
+kind: CloudflareAccessReusablePolicy
+metadata:
+  name: corp-employees
+  namespace: default
+  annotations:
+    # (optional) default: "false"
+    #   ensures that the resource isn't removed from cloudflare if the CR is deleted
+    cloudflare.zelic.io/prevent-destroy: "false"
+spec:
+  name: Allow Corp Employees
+  decision: allow
+  sessionDuration: 24h
+  include:
+    - emailDomains:
+        - my-domain.com
+```
+
+> **Deletion protection:** When `cloudflare.zelic.io/prevent-destroy` is not set to `"true"`, deleting a `CloudflareAccessReusablePolicy` checks the Cloudflare API (`app_count`) and keeps its finalizer in place while any Access application still references the policy. Detach or delete the referencing application(s) (or set `prevent-destroy: "true"`) to allow deletion to complete.
+
 ![Example App](./docs/images/app_example.png)
 
 ## Features
 Currently in Project scope
 - [x] Manage Cloudflare Access Groups
+- [x] Manage Cloudflare Access Reusable Policies
 - [x] Manage Cloudflare Access Applications (Self-Hosted & SaaS OIDC)
 - [x] Manage Cloudflare Access Tokens
 
@@ -87,6 +109,13 @@ spec:
   httpOnlyCookieAttribute: true
   logoUrl: "https://www.cloudflare.com/img/logo-web-badges/cf-logo-on-white-bg.svg"
   policies: 
+    # Reference a CloudflareAccessReusablePolicy CR (namespace defaults to the app's namespace)
+    - valueFrom:
+        name: corp-employees
+        namespace: default
+    # Or reference an existing Cloudflare reusable policy by UUID
+    - value: "f174e90a-fafe-4643-bbbc-4a0ed4fc8415"
+    # Inline policies continue to work as before and can be freely interleaved for precedence order
     - name: Allow my rules
       decision: allow
       include:

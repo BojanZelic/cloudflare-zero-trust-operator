@@ -2,28 +2,47 @@ package ctrlhelper
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 
 	"github.com/bojanzelic/cloudflare-zero-trust-operator/api/v1alpha1"
 	"github.com/bojanzelic/cloudflare-zero-trust-operator/internal/cfapi"
 	"github.com/pkg/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logger "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
+// PolicyInUseError indicates a CloudflareAccessReusablePolicy cannot be deleted because it is still referenced in Cloudflare.
+type PolicyInUseError struct {
+	PolicyID string
+	AppCount int64
+}
+
+func (e *PolicyInUseError) Error() string {
+	return fmt.Sprintf("cannot delete reusable policy %s: still referenced by %d Cloudflare Access application(s)", e.PolicyID, e.AppCount)
+}
+
 type ControllerHelper struct {
 	R client.Client
+}
+
+func isPreventDestroy(c CloudflareCR) bool {
+	annotations := c.GetAnnotations()
+	if annotationPreventDestroy, ok := annotations[v1alpha1.AnnotationPreventDestroy]; ok {
+		preventDestroy, _ := strconv.ParseBool(annotationPreventDestroy)
+
+		return preventDestroy
+	}
+
+	return false
 }
 
 func (h *ControllerHelper) EnsureFinalizer(ctx context.Context, c CloudflareCR) error {
 	log := logger.FromContext(ctx).WithName("finalizerHelper::CloudflareAccessGroupController")
 
-	annotations := c.GetAnnotations()
-	preventDestroy := false
-	if annotationPreventDestroy, ok := annotations[v1alpha1.AnnotationPreventDestroy]; ok {
-		preventDestroy, _ = strconv.ParseBool(annotationPreventDestroy)
-	}
+	preventDestroy := isPreventDestroy(c)
 
 	if preventDestroy && controllerutil.ContainsFinalizer(c, v1alpha1.FinalizerDeletion) {
 		controllerutil.RemoveFinalizer(c, v1alpha1.FinalizerDeletion)
@@ -44,7 +63,7 @@ func (h *ControllerHelper) EnsureFinalizer(ctx context.Context, c CloudflareCR) 
 	return nil
 }
 
-//nolint:cyclop
+//nolint:cyclop,gocognit
 func (h *ControllerHelper) ReconcileDeletion(ctx context.Context, api *cfapi.API, k8sCR CloudflareCR) (bool, error) {
 	log := logger.FromContext(ctx).WithName("finalizerHelper::ReconcileDeletion").WithValues(
 		"type", k8sCR.GetType(),
@@ -64,18 +83,61 @@ func (h *ControllerHelper) ReconcileDeletion(ctx context.Context, api *cfapi.API
 	// The object is being deleted
 	//nolint:nestif
 	if controllerutil.ContainsFinalizer(k8sCR, v1alpha1.FinalizerDeletion) {
+		preventDestroy := isPreventDestroy(k8sCR)
+
 		// our finalizer is present, so lets handle any external dependency
-		if k8sCR.GetID() != "" {
+		if !preventDestroy && k8sCR.GetID() != "" {
 			log.Info("will remove resource in Cloudflare")
 			var err error
 
-			switch k8sCR.(type) {
+			switch res := k8sCR.(type) {
 			case *v1alpha1.CloudflareAccessApplication:
-				err = api.DeleteAccessApplication(ctx, k8sCR.GetID())
+				managedSet := make(map[string]struct{}, len(res.Status.ManagedPolicyIDs))
+				for _, id := range res.Status.ManagedPolicyIDs {
+					if id != "" {
+						managedSet[id] = struct{}{}
+					}
+				}
+				legacyFallback := len(res.Status.ManagedPolicyIDs) == 0 && len(res.Status.ReferencedPolicyIDs) == 0 && !res.Spec.Policies.HasReferences()
+				protectedIDs := make(map[string]struct{}, len(res.Status.ReferencedPolicyIDs))
+				for _, id := range res.Status.ReferencedPolicyIDs {
+					if id != "" {
+						protectedIDs[id] = struct{}{}
+					}
+				}
+				var reusableList v1alpha1.CloudflareAccessReusablePolicyList
+				if listErr := h.R.List(ctx, &reusableList); listErr == nil {
+					for i := range reusableList.Items {
+						if pid := reusableList.Items[i].Status.AccessPolicyID; pid != "" {
+							protectedIDs[pid] = struct{}{}
+						}
+					}
+				} else if !meta.IsNoMatchError(listErr) {
+					return false, errors.Wrap(listErr, "unable to list CloudflareAccessReusablePolicy resources")
+				}
+				err = api.DeleteAccessApplicationWithManagedPolicies(ctx, res.GetID(), managedSet, legacyFallback, protectedIDs)
 			case *v1alpha1.CloudflareAccessGroup:
-				err = api.DeleteAccessGroup(ctx, k8sCR.GetID())
+				err = api.DeleteAccessGroup(ctx, res.GetID())
+			case *v1alpha1.CloudflareAccessReusablePolicy:
+				polInfo, getErr := api.GetAccessPolicy(ctx, res.GetID())
+				if getErr != nil {
+					if cfapi.IsNotFoundError(getErr) {
+						err = getErr
+					} else {
+						log.Error(getErr, "unable to inspect reusable policy before deletion")
+
+						return false, errors.Wrap(getErr, "unable to inspect reusable policy before deletion")
+					}
+				} else if polInfo.AppCount > 0 {
+					return false, &PolicyInUseError{
+						PolicyID: res.GetID(),
+						AppCount: polInfo.AppCount,
+					}
+				} else {
+					err = api.DeleteAccessPolicy(ctx, res.GetID())
+				}
 			case *v1alpha1.CloudflareServiceToken:
-				err = api.DeleteAccessServiceToken(ctx, k8sCR.GetID())
+				err = api.DeleteAccessServiceToken(ctx, res.GetID())
 			default:
 				return false, errors.Errorf("unknown type %T", k8sCR)
 			}
@@ -91,6 +153,8 @@ func (h *ControllerHelper) ReconcileDeletion(ctx context.Context, api *cfapi.API
 			} else {
 				log.Info("resource removed in Cloudflare")
 			}
+		} else if preventDestroy {
+			log.Info("prevent-destroy annotation is set - skipping Cloudflare deletion")
 		}
 
 		// remove our finalizer from the list and update it.

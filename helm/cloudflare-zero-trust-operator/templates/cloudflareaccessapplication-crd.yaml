@@ -556,9 +556,30 @@ spec:
                             type: boolean
                         type: object
                       type: array
-                  required:
-                  - decision
-                  - name
+                    value:
+                      description: |-
+                        ID of an existing Cloudflare Access reusable policy.
+                        Cannot be used with valueFrom or inline policy fields.
+                      minLength: 1
+                      type: string
+                    valueFrom:
+                      description: |-
+                        Reference to a CloudflareAccessReusablePolicy CR.
+                        Cannot be used with value or inline policy fields.
+                      properties:
+                        name:
+                          description: |-
+                            `name` is the name of the CloudflareAccessReusablePolicy.
+                            Required
+                          type: string
+                        namespace:
+                          description: |-
+                            `namespace` is the namespace of the CloudflareAccessReusablePolicy.
+                            Defaults to the referencing CloudflareAccessApplication's namespace when omitted.
+                          type: string
+                      required:
+                      - name
+                      type: object
                   type: object
                 type: array
               saasApp:
@@ -788,6 +809,18 @@ spec:
               issuer:
                 description: Issuer is the OIDC issuer URL for SaaS applications.
                 type: string
+              managedPolicyIds:
+                description: ManagedPolicyIDs tracks reusable policy IDs created and
+                  owned inline by this application.
+                items:
+                  type: string
+                type: array
+              referencedPolicyIds:
+                description: ReferencedPolicyIDs tracks reusable policy IDs referenced
+                  via value or valueFrom.
+                items:
+                  type: string
+                type: array
               secretRef:
                 description: SecretRef is the reference to the generated Secret for
                   SaaS OIDC applications.

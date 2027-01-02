@@ -40,8 +40,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logger "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // CloudflareAccessApplicationReconciler reconciles a CloudflareAccessApplication object.
@@ -62,6 +64,7 @@ const (
 // +kubebuilder:rbac:groups=cloudflare.zelic.io,resources=cloudflareaccessapplications,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=cloudflare.zelic.io,resources=cloudflareaccessapplications/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=cloudflare.zelic.io,resources=cloudflareaccessapplications/finalizers,verbs=update
+// +kubebuilder:rbac:groups=cloudflare.zelic.io,resources=cloudflareaccessreusablepolicies,verbs=get;list;watch
 
 //nolint:cyclop,gocognit,gocyclo
 func (r *CloudflareAccessApplicationReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -286,31 +289,32 @@ func (r *CloudflareAccessApplicationReconciler) Reconcile(ctx context.Context, r
 		return ctrl.Result{}, errors.Wrap(err, "unable get access policies")
 	}
 
-	if err := apService.PopulateAccessPolicyReferences(ctx, services.ToAccessPolicyList(app.Spec.Policies)); err != nil {
-		_, err = controllerutil.CreateOrPatch(ctx, r.Client, app, func() error {
+	resolvedPolicies, err := apService.PopulateApplicationPolicyReferences(ctx, app.Namespace, app.Spec.Policies)
+	if err != nil {
+		if _, statusErr := controllerutil.CreateOrPatch(ctx, r.Client, app, func() error {
 			meta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{Type: statusDegrated, Status: metav1.ConditionFalse, Reason: "InvalidReference", Message: err.Error()})
 
 			return nil
-		})
-
-		log.Info("failed to update access policies")
-
-		if err != nil {
-			return ctrl.Result{}, errors.Wrap(err, "Failed to update CloudflareAccessApplication status")
+		}); statusErr != nil {
+			return ctrl.Result{}, errors.Wrap(statusErr, "Failed to update CloudflareAccessApplication status")
 		}
+
+		log.Info("failed to update access policies", "error", err.Error())
 
 		// don't requeue
 		return ctrl.Result{}, nil
 	}
-	expectedPolicies := app.Spec.Policies.ToCloudflare()
+	expectedPolicies := resolvedPolicies.ToCloudflare()
 	expectedPolicies.SortByPrecidence()
 
-	err = r.ReconcilePolicies(ctx, api, app, currentPolicies, expectedPolicies)
+	managedIDs, referencedIDs, err := r.ReconcilePolicies(ctx, api, app, currentPolicies, expectedPolicies)
 	if err != nil {
 		return ctrl.Result{}, errors.Wrap(err, "unable to reconcile access policies")
 	}
 
 	if _, err = controllerutil.CreateOrPatch(ctx, r.Client, app, func() error {
+		app.Status.ManagedPolicyIDs = managedIDs
+		app.Status.ReferencedPolicyIDs = referencedIDs
 		meta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{Type: statusAvailable, Status: metav1.ConditionTrue, Reason: "Reconciling", Message: "App Reconciled Successfully"})
 
 		return nil
@@ -550,8 +554,75 @@ func (r *CloudflareAccessApplicationReconciler) ReconcileStatus(
 }
 
 //nolint:gocognit,cyclop,gocyclo
-func (r *CloudflareAccessApplicationReconciler) ReconcilePolicies(ctx context.Context, api *cfapi.API, app *v1alpha1.CloudflareAccessApplication, current, expected cfcollections.AccessPolicyCollection) error {
+func (r *CloudflareAccessApplicationReconciler) ReconcilePolicies(
+	ctx context.Context,
+	api *cfapi.API,
+	app *v1alpha1.CloudflareAccessApplication,
+	current, expected cfcollections.AccessPolicyCollection,
+) ([]string, []string, error) {
 	log := logger.FromContext(ctx)
+
+	expectedReferencedSet := make(map[string]struct{})
+	inlineCount := 0
+	for i := range expected {
+		if expected[i].Referenced {
+			if expected[i].ID != "" {
+				expectedReferencedSet[expected[i].ID] = struct{}{}
+			}
+		} else {
+			inlineCount++
+		}
+	}
+
+	statusManagedSet := make(map[string]struct{}, len(app.Status.ManagedPolicyIDs))
+	for _, id := range app.Status.ManagedPolicyIDs {
+		if id != "" {
+			statusManagedSet[id] = struct{}{}
+		}
+	}
+
+	statusReferencedSet := make(map[string]struct{}, len(app.Status.ReferencedPolicyIDs))
+	for _, id := range app.Status.ReferencedPolicyIDs {
+		if id != "" {
+			statusReferencedSet[id] = struct{}{}
+		}
+	}
+
+	legacyFallback := len(app.Status.ManagedPolicyIDs) == 0 && len(app.Status.ReferencedPolicyIDs) == 0 && !app.Spec.Policies.HasReferences()
+
+	protectedCRPolicyIDs := make(map[string]struct{})
+	if legacyFallback {
+		var reusableList v1alpha1.CloudflareAccessReusablePolicyList
+		if listErr := r.Client.List(ctx, &reusableList); listErr == nil {
+			for i := range reusableList.Items {
+				if pid := reusableList.Items[i].Status.AccessPolicyID; pid != "" {
+					protectedCRPolicyIDs[pid] = struct{}{}
+				}
+			}
+		} else if !meta.IsNoMatchError(listErr) {
+			return nil, nil, errors.Wrap(listErr, "unable to list CloudflareAccessReusablePolicy resources")
+		}
+	}
+
+	isManaged := func(id string) bool {
+		if id == "" {
+			return false
+		}
+		if _, ref := expectedReferencedSet[id]; ref {
+			return false
+		}
+		if _, ref := statusReferencedSet[id]; ref {
+			return false
+		}
+		if _, prot := protectedCRPolicyIDs[id]; prot {
+			return false
+		}
+		if _, ok := statusManagedSet[id]; ok {
+			return true
+		}
+
+		return legacyFallback
+	}
 
 	allReusable := true
 	for _, p := range current {
@@ -565,7 +636,13 @@ func (r *CloudflareAccessApplicationReconciler) ReconcilePolicies(ctx context.Co
 	allEqual := len(current) == len(expected)
 	if allEqual {
 		for i := range expected {
-			if !cfcollections.AccessPoliciesEqual(&current[i], &expected[i]) {
+			if expected[i].Referenced {
+				if current[i].ID != expected[i].ID || current[i].Precedence != i+1 {
+					allEqual = false
+
+					break
+				}
+			} else if !isManaged(current[i].ID) || !cfcollections.AccessPoliciesEqual(&current[i], &expected[i]) {
 				allEqual = false
 
 				break
@@ -574,75 +651,138 @@ func (r *CloudflareAccessApplicationReconciler) ReconcilePolicies(ctx context.Co
 	}
 
 	if allReusable && allEqual {
-		return nil
+		managedIDs := make([]string, 0, inlineCount)
+		referencedIDs := make([]string, 0, len(expected)-inlineCount)
+		for i := range expected {
+			if expected[i].Referenced {
+				referencedIDs = append(referencedIDs, expected[i].ID)
+			} else {
+				managedIDs = append(managedIDs, current[i].ID)
+			}
+		}
+
+		return managedIDs, referencedIDs, nil
 	}
 
 	migratedLegacy := false
+	migratedInline := 0
+	var migratedPolicies []cftypes.AccessPolicy
 	for i := range current {
 		if !current[i].Reusable {
 			migratedLegacy = true
-			if i < len(expected) {
+			if migratedInline < inlineCount {
+				migratedInline++
 				log.Info("migrating legacy application policy to reusable policy", "policyId", current[i].ID, "policyName", current[i].Name, "domain", app.Spec.Domain)
 				if err := api.MakeAccessPolicyReusable(ctx, app.Status.AccessApplicationID, current[i].ID); err == nil {
 					current[i].Reusable = true
+					migratedPolicies = append(migratedPolicies, current[i])
 				} else {
 					log.Info("make_reusable fallback: replacing legacy application policy", "policyId", current[i].ID, "reason", err.Error())
 					if delErr := api.DeleteLegacyApplicationPolicy(ctx, app.Status.AccessApplicationID, current[i].ID); delErr != nil && !cfapi.IsNotFoundError(delErr) {
-						return errors.Wrap(delErr, "unable to delete legacy application policy during migration")
+						return nil, nil, errors.Wrap(delErr, "unable to delete legacy application policy during migration")
 					}
 					current[i].ID = ""
 				}
 			} else {
 				log.Info("deleting excess legacy application policy", "policyId", current[i].ID, "policyName", current[i].Name, "domain", app.Spec.Domain)
 				if err := api.DeleteLegacyApplicationPolicy(ctx, app.Status.AccessApplicationID, current[i].ID); err != nil && !cfapi.IsNotFoundError(err) {
-					return errors.Wrap(err, "unable to delete excess legacy application policy")
+					return nil, nil, errors.Wrap(err, "unable to delete excess legacy application policy")
 				}
 				current[i].ID = ""
 			}
 		}
 	}
 
-	currentReusableIDs := make([]string, 0, len(current))
+	currentAttachedIDs := make([]string, 0, len(current))
+	currentManaged := make([]cftypes.AccessPolicy, 0, len(current))
+	seenManaged := make(map[string]struct{})
 	for _, p := range current {
 		if p.Reusable && p.ID != "" {
-			currentReusableIDs = append(currentReusableIDs, p.ID)
+			currentAttachedIDs = append(currentAttachedIDs, p.ID)
+			if isManaged(p.ID) {
+				if _, seen := seenManaged[p.ID]; !seen {
+					currentManaged = append(currentManaged, p)
+					seenManaged[p.ID] = struct{}{}
+				}
+			}
+		}
+	}
+	for _, p := range migratedPolicies {
+		if p.ID != "" {
+			if _, seen := seenManaged[p.ID]; !seen {
+				currentManaged = append(currentManaged, p)
+				seenManaged[p.ID] = struct{}{}
+			}
 		}
 	}
 
-	desiredPolicyIDs := make([]string, 0, len(expected))
+	claimedManaged := make([]bool, len(currentManaged))
+	resolvedInlineIDs := make([]string, len(expected))
+
+	// First pass: claim exact content matches so reordering around references avoids unnecessary API updates.
 	for i := range expected {
+		if expected[i].Referenced {
+			continue
+		}
+		for j := range currentManaged {
+			if claimedManaged[j] {
+				continue
+			}
+			if cfcollections.AccessPolicyContentEqual(&currentManaged[j], &expected[i]) {
+				claimedManaged[j] = true
+				resolvedInlineIDs[i] = currentManaged[j].ID
+
+				break
+			}
+		}
+	}
+
+	// Second pass: pair remaining inline policies with unclaimed managed policies, or create new ones.
+	nextUnclaimed := 0
+	for i := range expected {
+		if expected[i].Referenced || resolvedInlineIDs[i] != "" {
+			continue
+		}
+
 		exp := expected[i]
 		exp.Precedence = i + 1
 
-		if i < len(current) && current[i].Reusable && current[i].ID != "" {
-			if !cfcollections.AccessPolicyContentEqual(&current[i], &exp) {
-				polInfo, err := api.GetAccessPolicy(ctx, current[i].ID)
-				if err == nil && polInfo.AppCount <= 1 {
-					exp.ID = current[i].ID
-					log.Info("accesspolicy is changed - updating...", "policyId", exp.ID, "policyName", exp.Name, "domain", app.Spec.Domain)
-					if _, err = api.UpdateAccessPolicy(ctx, exp); err != nil {
-						return errors.Wrap(err, "Unable to update access policy")
-					}
-					desiredPolicyIDs = append(desiredPolicyIDs, current[i].ID)
+		pairedIdx := -1
+		for nextUnclaimed < len(currentManaged) {
+			if !claimedManaged[nextUnclaimed] {
+				pairedIdx = nextUnclaimed
+				claimedManaged[nextUnclaimed] = true
+				nextUnclaimed++
 
-					continue
-				}
+				break
+			}
+			nextUnclaimed++
+		}
 
-				if err != nil && !cfapi.IsNotFoundError(err) {
-					return errors.Wrap(err, "Unable to inspect access policy")
+		if pairedIdx >= 0 {
+			cur := currentManaged[pairedIdx]
+			polInfo, err := api.GetAccessPolicy(ctx, cur.ID)
+			if err == nil && polInfo.AppCount <= 1 {
+				exp.ID = cur.ID
+				log.Info("accesspolicy is changed - updating...", "policyId", exp.ID, "policyName", exp.Name, "domain", app.Spec.Domain)
+				if _, err = api.UpdateAccessPolicy(ctx, exp); err != nil {
+					return nil, nil, errors.Wrap(err, "Unable to update access policy")
 				}
-
-				log.Info("creating dedicated reusable accesspolicy...", "policyName", exp.Name, "domain", app.Spec.Domain)
-				created, createErr := api.CreateAccessPolicy(ctx, exp)
-				if createErr != nil {
-					return errors.Wrap(createErr, "Unable to create access policy")
-				}
-				desiredPolicyIDs = append(desiredPolicyIDs, created.ID)
+				resolvedInlineIDs[i] = cur.ID
 
 				continue
 			}
 
-			desiredPolicyIDs = append(desiredPolicyIDs, current[i].ID)
+			if err != nil && !cfapi.IsNotFoundError(err) {
+				return nil, nil, errors.Wrap(err, "Unable to inspect access policy")
+			}
+
+			log.Info("creating dedicated reusable accesspolicy...", "policyName", exp.Name, "domain", app.Spec.Domain)
+			created, createErr := api.CreateAccessPolicy(ctx, exp)
+			if createErr != nil {
+				return nil, nil, errors.Wrap(createErr, "Unable to create access policy")
+			}
+			resolvedInlineIDs[i] = created.ID
 
 			continue
 		}
@@ -650,9 +790,22 @@ func (r *CloudflareAccessApplicationReconciler) ReconcilePolicies(ctx context.Co
 		log.Info("accesspolicy is missing - creating...", "policyName", exp.Name, "domain", app.Spec.Domain)
 		created, err := api.CreateAccessPolicy(ctx, exp)
 		if err != nil {
-			return errors.Wrap(err, "Unable to create access policy")
+			return nil, nil, errors.Wrap(err, "Unable to create access policy")
 		}
-		desiredPolicyIDs = append(desiredPolicyIDs, created.ID)
+		resolvedInlineIDs[i] = created.ID
+	}
+
+	desiredPolicyIDs := make([]string, 0, len(expected))
+	desiredManagedIDs := make([]string, 0, inlineCount)
+	desiredReferencedIDs := make([]string, 0, len(expected)-inlineCount)
+	for i := range expected {
+		if expected[i].Referenced {
+			desiredPolicyIDs = append(desiredPolicyIDs, expected[i].ID)
+			desiredReferencedIDs = append(desiredReferencedIDs, expected[i].ID)
+		} else {
+			desiredPolicyIDs = append(desiredPolicyIDs, resolvedInlineIDs[i])
+			desiredManagedIDs = append(desiredManagedIDs, resolvedInlineIDs[i])
+		}
 	}
 
 	precedencesChanged := false
@@ -666,9 +819,9 @@ func (r *CloudflareAccessApplicationReconciler) ReconcilePolicies(ctx context.Co
 		}
 	}
 
-	if migratedLegacy || precedencesChanged || !reflect.DeepEqual(currentReusableIDs, desiredPolicyIDs) {
+	if migratedLegacy || precedencesChanged || !reflect.DeepEqual(currentAttachedIDs, desiredPolicyIDs) {
 		if _, err := api.SetAccessApplicationPolicies(ctx, app.ToCloudflare(), desiredPolicyIDs); err != nil {
-			return errors.Wrap(err, "Unable to link access policies to application")
+			return nil, nil, errors.Wrap(err, "Unable to link access policies to application")
 		}
 	}
 
@@ -677,29 +830,98 @@ func (r *CloudflareAccessApplicationReconciler) ReconcilePolicies(ctx context.Co
 		desiredSet[id] = struct{}{}
 	}
 
-	for _, curPol := range current {
-		if curPol.Reusable && curPol.ID != "" {
-			if _, stillUsed := desiredSet[curPol.ID]; !stillUsed {
-				polInfo, err := api.GetAccessPolicy(ctx, curPol.ID)
-				if err != nil {
-					if cfapi.IsNotFoundError(err) {
-						continue
-					}
+	// Only clean up orphaned app-managed inline policies; never delete referenced or CR-owned policies.
+	for _, curPol := range currentManaged {
+		if curPol.ID == "" {
+			continue
+		}
+		if _, stillUsed := desiredSet[curPol.ID]; stillUsed {
+			continue
+		}
+		if _, ref := expectedReferencedSet[curPol.ID]; ref {
+			continue
+		}
+		if _, prot := protectedCRPolicyIDs[curPol.ID]; prot {
+			continue
+		}
 
-					return errors.Wrap(err, "Unable to check removed access policy")
-				}
+		polInfo, err := api.GetAccessPolicy(ctx, curPol.ID)
+		if err != nil {
+			if cfapi.IsNotFoundError(err) {
+				continue
+			}
 
-				if polInfo.AppCount == 0 {
-					log.Info("accesspolicy is removed - deleting...", "policyId", curPol.ID, "policyName", curPol.Name, "domain", app.Spec.Domain)
-					if err := api.DeleteAccessPolicy(ctx, curPol.ID); err != nil && !cfapi.IsNotFoundError(err) {
-						return errors.Wrap(err, "Unable to delete access policy")
-					}
-				}
+			return nil, nil, errors.Wrap(err, "Unable to check removed access policy")
+		}
+
+		if polInfo.AppCount == 0 {
+			log.Info("accesspolicy is removed - deleting...", "policyId", curPol.ID, "policyName", curPol.Name, "domain", app.Spec.Domain)
+			if err := api.DeleteAccessPolicy(ctx, curPol.ID); err != nil && !cfapi.IsNotFoundError(err) {
+				return nil, nil, errors.Wrap(err, "Unable to delete access policy")
 			}
 		}
 	}
 
-	return nil
+	return desiredManagedIDs, desiredReferencedIDs, nil
+}
+
+func reusablePolicyRefChangedPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return true
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldPolicy, okOld := e.ObjectOld.(*v1alpha1.CloudflareAccessReusablePolicy)
+			newPolicy, okNew := e.ObjectNew.(*v1alpha1.CloudflareAccessReusablePolicy)
+			if !okOld || !okNew {
+				return false
+			}
+
+			return oldPolicy.Status.AccessPolicyID != newPolicy.Status.AccessPolicyID
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return false
+		},
+		GenericFunc: func(e event.GenericEvent) bool {
+			return false
+		},
+	}
+}
+
+func (r *CloudflareAccessApplicationReconciler) findApplicationsForReusablePolicy(
+	ctx context.Context,
+	obj client.Object,
+) []reconcile.Request {
+	policyKey := types.NamespacedName{
+		Namespace: obj.GetNamespace(),
+		Name:      obj.GetName(),
+	}
+
+	var appList v1alpha1.CloudflareAccessApplicationList
+	if err := r.Client.List(ctx, &appList); err != nil {
+		logger.FromContext(ctx).Error(err, "unable to list CloudflareAccessApplications for reusable policy watch")
+
+		return nil
+	}
+
+	requests := make([]reconcile.Request, 0)
+	for i := range appList.Items {
+		app := &appList.Items[i]
+		for _, p := range app.Spec.Policies {
+			if p.ValueFrom != nil && p.ValueFrom.ToNamespacedName(app.Namespace) == policyKey {
+				requests = append(requests, reconcile.Request{
+					NamespacedName: types.NamespacedName{
+						Namespace: app.Namespace,
+						Name:      app.Name,
+					},
+				})
+
+				break
+			}
+		}
+	}
+
+	return requests
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -716,6 +938,11 @@ func (r *CloudflareAccessApplicationReconciler) SetupWithManager(mgr ctrl.Manage
 				},
 			},
 		))).
+		Watches(
+			&v1alpha1.CloudflareAccessReusablePolicy{},
+			handler.EnqueueRequestsFromMapFunc(r.findApplicationsForReusablePolicy),
+			builder.WithPredicates(reusablePolicyRefChangedPredicate()),
+		).
 		Owns(&corev1.Secret{}).
 		Complete(r)
 }

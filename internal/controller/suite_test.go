@@ -122,6 +122,11 @@ var _ = BeforeSuite(func() {
 		Scheme: k8sClient.Scheme(),
 		Helper: controllerHelper,
 	}).SetupWithManager(k8sManager)).ToNot(HaveOccurred())
+	Expect((&CloudflareAccessReusablePolicyReconciler{
+		Client: k8sClient,
+		Scheme: k8sClient.Scheme(),
+		Helper: controllerHelper,
+	}).SetupWithManager(k8sManager)).ToNot(HaveOccurred())
 	Expect((&CloudflareAccessApplicationReconciler{
 		Client: k8sClient,
 		Scheme: k8sClient.Scheme(),
