@@ -142,6 +142,26 @@ func (r *CloudflareAccessApplicationReconciler) Reconcile(ctx context.Context, r
 		return ctrl.Result{}, err
 	}
 
+	if err := app.Spec.Policies.Validate(); err != nil {
+		if _, statusErr := controllerutil.CreateOrPatch(ctx, r.Client, app, func() error {
+			meta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{
+				Type:    statusAvailable,
+				Status:  metav1.ConditionFalse,
+				Reason:  "InvalidSpec",
+				Message: err.Error(),
+			})
+
+			return nil
+		}); statusErr != nil {
+			log.Error(statusErr, "Failed to update CloudflareAccessApplication status")
+		}
+
+		log.Info("invalid access policy spec", "error", err.Error())
+
+		// don't requeue
+		return ctrl.Result{}, nil
+	}
+
 	var existingSecret *corev1.Secret
 	var existingClientSecret string
 	var existingSecretAppID string

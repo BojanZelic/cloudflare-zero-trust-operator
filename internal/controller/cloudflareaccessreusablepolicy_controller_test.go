@@ -560,49 +560,57 @@ var _ = Describe("CloudflareAccessReusablePolicy controller", Ordered, func() {
 		}, time.Second*25, time.Second).Should(BeTrue())
 	})
 
-	It("should enforce CEL validation rules on CloudflareAccessApplication policies", func() {
-		By("Rejecting both value and valueFrom")
-		err := k8sClient.Create(ctx, &v1alpha1.CloudflareAccessApplication{
-			ObjectMeta: metav1.ObjectMeta{Name: "cel-both-" + uniqueRunSuffix, Namespace: testNS},
-			Spec: v1alpha1.CloudflareAccessApplicationSpec{
-				Name:   "cel both",
-				Domain: "cel-both.cf-operator-tests.uk",
-				Policies: v1alpha1.CloudflareAccessPolicyList{
-					{
-						Value:     "some-id",
-						ValueFrom: &v1alpha1.AccessReusablePolicyReference{Name: "some-pol"},
-					},
+	It("should report InvalidSpec when CloudflareAccessApplication policies are invalid", func() {
+		cases := []struct {
+			name   string
+			policy v1alpha1.CloudflareAccessPolicy
+			substr string
+		}{
+			{
+				name: "invalid-both-" + uniqueRunSuffix,
+				policy: v1alpha1.CloudflareAccessPolicy{
+					Value:     "some-id",
+					ValueFrom: &v1alpha1.AccessReusablePolicyReference{Name: "some-pol"},
 				},
+				substr: "mutually exclusive",
 			},
-		})
-		Expect(err).To(HaveOccurred())
-
-		By("Rejecting valueFrom combined with inline fields")
-		err = k8sClient.Create(ctx, &v1alpha1.CloudflareAccessApplication{
-			ObjectMeta: metav1.ObjectMeta{Name: "cel-mixed-" + uniqueRunSuffix, Namespace: testNS},
-			Spec: v1alpha1.CloudflareAccessApplicationSpec{
-				Name:   "cel mixed",
-				Domain: "cel-mixed.cf-operator-tests.uk",
-				Policies: v1alpha1.CloudflareAccessPolicyList{
-					{
-						Name:      "inline-name",
-						Decision:  "allow",
-						ValueFrom: &v1alpha1.AccessReusablePolicyReference{Name: "some-pol"},
-					},
+			{
+				name: "invalid-mixed-" + uniqueRunSuffix,
+				policy: v1alpha1.CloudflareAccessPolicy{
+					Name:      "inline-name",
+					Decision:  "allow",
+					ValueFrom: &v1alpha1.AccessReusablePolicyReference{Name: "some-pol"},
 				},
+				substr: "cannot be set when value or valueFrom is specified",
 			},
-		})
-		Expect(err).To(HaveOccurred())
+			{
+				name:   "invalid-empty-" + uniqueRunSuffix,
+				policy: v1alpha1.CloudflareAccessPolicy{},
+				substr: "either value/valueFrom or both name and decision",
+			},
+		}
 
-		By("Rejecting an empty policy object")
-		err = k8sClient.Create(ctx, &v1alpha1.CloudflareAccessApplication{
-			ObjectMeta: metav1.ObjectMeta{Name: "cel-empty-" + uniqueRunSuffix, Namespace: testNS},
-			Spec: v1alpha1.CloudflareAccessApplicationSpec{
-				Name:     "cel empty",
-				Domain:   "cel-empty.cf-operator-tests.uk",
-				Policies: v1alpha1.CloudflareAccessPolicyList{{}},
-			},
-		})
-		Expect(err).To(HaveOccurred())
+		for _, tc := range cases {
+			key := types.NamespacedName{Name: tc.name, Namespace: testNS}
+			createdAppKeys = append(createdAppKeys, key)
+			Expect(k8sClient.Create(ctx, &v1alpha1.CloudflareAccessApplication{
+				ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+				Spec: v1alpha1.CloudflareAccessApplicationSpec{
+					Name:     tc.name,
+					Domain:   tc.name + ".cf-operator-tests.uk",
+					Policies: v1alpha1.CloudflareAccessPolicyList{tc.policy},
+				},
+			})).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				found := &v1alpha1.CloudflareAccessApplication{}
+				g.Expect(k8sClient.Get(ctx, key, found)).To(Succeed())
+				cond := meta.FindStatusCondition(found.Status.Conditions, statusAvailable)
+				g.Expect(cond).ToNot(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(cond.Reason).To(Equal("InvalidSpec"))
+				g.Expect(cond.Message).To(ContainSubstring(tc.substr))
+			}, time.Second*15, time.Second).Should(Succeed())
+		}
 	})
 })

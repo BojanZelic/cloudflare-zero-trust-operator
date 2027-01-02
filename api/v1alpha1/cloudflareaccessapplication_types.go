@@ -17,6 +17,8 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"fmt"
+
 	"github.com/bojanzelic/cloudflare-zero-trust-operator/internal/cfcollections"
 	"github.com/bojanzelic/cloudflare-zero-trust-operator/internal/cftypes"
 	corev1 "k8s.io/api/core/v1"
@@ -278,11 +280,7 @@ type SaaSSecretRef struct {
 	DiscoveryURLKey string `json:"discoveryUrlKey,omitempty"`
 }
 
-// +kubebuilder:validation:XValidation:rule="!(has(self.value) && has(self.valueFrom))",message="value and valueFrom are mutually exclusive"
-// +kubebuilder:validation:XValidation:rule="!(has(self.value) || has(self.valueFrom)) || (!has(self.name) && !has(self.decision))",message="inline policy fields (name, decision) cannot be set when value or valueFrom is specified"
-// +kubebuilder:validation:XValidation:rule="!(has(self.value) || has(self.valueFrom)) || (!has(self.include) && !has(self.require))",message="inline policy rules (include, require) cannot be set when value or valueFrom is specified"
-// +kubebuilder:validation:XValidation:rule="!(has(self.value) || has(self.valueFrom)) || !has(self.exclude)",message="inline policy rules (exclude) cannot be set when value or valueFrom is specified"
-// +kubebuilder:validation:XValidation:rule="(has(self.value) || has(self.valueFrom)) || (has(self.name) && has(self.decision))",message="either value/valueFrom or both name and decision must be specified"
+// CloudflareAccessPolicy defines an inline Access policy or a reference to a reusable Access policy.
 type CloudflareAccessPolicy struct {
 	// ID of an existing Cloudflare Access reusable policy.
 	// Cannot be used with valueFrom or inline policy fields.
@@ -321,6 +319,31 @@ func (c CloudflareAccessPolicy) IsReference() bool {
 	return c.Value != "" || c.ValueFrom != nil
 }
 
+// Validate checks that a policy entry specifies either a reusable policy reference or an inline policy definition.
+func (c CloudflareAccessPolicy) Validate() error {
+	if c.Value != "" && c.ValueFrom != nil {
+		return fmt.Errorf("value and valueFrom are mutually exclusive")
+	}
+
+	hasInline := c.Name != "" || c.Decision != "" || len(c.Include) > 0 || len(c.Require) > 0 || len(c.Exclude) > 0
+	if c.IsReference() {
+		if hasInline {
+			return fmt.Errorf("inline policy fields (name, decision, include, require, exclude) cannot be set when value or valueFrom is specified")
+		}
+		if c.ValueFrom != nil && c.ValueFrom.Name == "" {
+			return fmt.Errorf("valueFrom.name must be specified")
+		}
+
+		return nil
+	}
+
+	if c.Name == "" || c.Decision == "" {
+		return fmt.Errorf("either value/valueFrom or both name and decision must be specified")
+	}
+
+	return nil
+}
+
 func (c CloudflareAccessPolicy) GetInclude() []CloudFlareAccessGroupRule {
 	return c.Include
 }
@@ -334,6 +357,17 @@ func (c CloudflareAccessPolicy) GetRequire() []CloudFlareAccessGroupRule {
 }
 
 type CloudflareAccessPolicyList []CloudflareAccessPolicy
+
+// Validate validates every policy entry in the list.
+func (aps CloudflareAccessPolicyList) Validate() error {
+	for i, policy := range aps {
+		if err := policy.Validate(); err != nil {
+			return fmt.Errorf("spec.policies[%d]: %w", i, err)
+		}
+	}
+
+	return nil
+}
 
 // HasReferences returns true if any entry in the policy list references a reusable policy.
 func (aps CloudflareAccessPolicyList) HasReferences() bool {

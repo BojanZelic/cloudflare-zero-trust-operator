@@ -123,4 +123,46 @@ var _ = Describe("CloudflareAccessReusablePolicy", Label("CloudflareAccessReusab
 			Name:      "shared",
 		}))
 	})
+
+	It("validates inline and referenced CloudflareAccessPolicy entries", func() {
+		validInline := v1alpha1.CloudflareAccessPolicy{
+			Name:     "inline",
+			Decision: "allow",
+			Include:  []v1alpha1.CloudFlareAccessGroupRule{{Emails: []string{"a@example.com"}}},
+		}
+		validValue := v1alpha1.CloudflareAccessPolicy{Value: "policy-uuid"}
+		validValueFrom := v1alpha1.CloudflareAccessPolicy{
+			ValueFrom: &v1alpha1.AccessReusablePolicyReference{Name: "shared"},
+		}
+
+		Expect(validInline.Validate()).To(Succeed())
+		Expect(validValue.Validate()).To(Succeed())
+		Expect(validValueFrom.Validate()).To(Succeed())
+		Expect(v1alpha1.CloudflareAccessPolicyList{validInline, validValue, validValueFrom}.Validate()).To(Succeed())
+
+		Expect((v1alpha1.CloudflareAccessPolicy{
+			Value:     "policy-uuid",
+			ValueFrom: &v1alpha1.AccessReusablePolicyReference{Name: "shared"},
+		}).Validate()).To(MatchError(ContainSubstring("mutually exclusive")))
+
+		Expect((v1alpha1.CloudflareAccessPolicy{
+			ValueFrom: &v1alpha1.AccessReusablePolicyReference{Name: "shared"},
+			Name:      "inline",
+			Decision:  "allow",
+		}).Validate()).To(MatchError(ContainSubstring("cannot be set when value or valueFrom is specified")))
+
+		Expect((v1alpha1.CloudflareAccessPolicy{
+			Value:   "policy-uuid",
+			Include: []v1alpha1.CloudFlareAccessGroupRule{{Emails: []string{"a@example.com"}}},
+		}).Validate()).To(MatchError(ContainSubstring("cannot be set when value or valueFrom is specified")))
+
+		Expect((v1alpha1.CloudflareAccessPolicy{
+			ValueFrom: &v1alpha1.AccessReusablePolicyReference{Name: ""},
+		}).Validate()).To(MatchError(ContainSubstring("valueFrom.name")))
+
+		Expect((v1alpha1.CloudflareAccessPolicy{}).Validate()).To(MatchError(ContainSubstring("either value/valueFrom or both name and decision")))
+
+		err := (v1alpha1.CloudflareAccessPolicyList{validInline, {}}).Validate()
+		Expect(err).To(MatchError(ContainSubstring("spec.policies[1]")))
+	})
 })

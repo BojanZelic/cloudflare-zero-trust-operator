@@ -89,6 +89,8 @@ spec:
                   Policies is the ordered set of policies that should be applied to the application
                   Order determines precidence
                 items:
+                  description: CloudflareAccessPolicy defines an inline Access policy
+                    or a reference to a reusable Access policy.
                   properties:
                     decision:
                       description: 'Decision ex: allow, deny, non_identity, bypass -
